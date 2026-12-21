@@ -1,0 +1,115 @@
+name: Dependabot Sync & Auto-Merge
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-sync-auto-merge-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-and-auto-merge:
+    name: Sync & Enable Auto-Merge for Dependabot PRs
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      github.event.pull_request.user.login == 'dependabot[bot]'
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      EVENT_NAME: ${{ github.event_name }}
+      PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+    steps:
+      - name: Merge default branch into Dependabot PRs and enable auto-merge
+        run: |
+          set -euo pipefail
+
+          process_pr() {
+            local pr_number="$1"
+            echo "=== Processing Dependabot PR #${pr_number} ==="
+
+            local pr_json
+            pr_json="$(gh api "repos/${REPO}/pulls/${pr_number}")"
+
+            local author state is_draft base_ref head_sha auto_merge
+            author="$(jq -r '.user.login' <<< "$pr_json")"
+            state="$(jq -r '.state' <<< "$pr_json")"
+            is_draft="$(jq -r '.draft' <<< "$pr_json")"
+            base_ref="$(jq -r '.base.ref' <<< "$pr_json")"
+            head_sha="$(jq -r '.head.sha' <<< "$pr_json")"
+            auto_merge="$(jq -r '.auto_merge != null' <<< "$pr_json")"
+
+            if [[ "$author" != "dependabot[bot]" ]]; then
+              echo "Skipping PR #${pr_number}: author is '${author}', not dependabot[bot]."
+              return 0
+            fi
+
+            if [[ "$state" != "open" || "$is_draft" == "true" ]]; then
+              echo "Skipping PR #${pr_number}: state=${state}, draft=${is_draft}."
+              return 0
+            fi
+
+            if [[ "$base_ref" != "$DEFAULT_BRANCH" ]]; then
+              echo "Skipping PR #${pr_number}: base branch '${base_ref}' != '${DEFAULT_BRANCH}'."
+              return 0
+            fi
+
+            # 1. Merge latest default branch changes into the PR branch if behind
+            local behind_by
+            behind_by="$(gh api "repos/${REPO}/compare/${head_sha}...${DEFAULT_BRANCH}" --jq '.ahead_by')"
+            if [[ "$behind_by" -gt 0 ]]; then
+              echo "PR #${pr_number} is behind ${DEFAULT_BRANCH} by ${behind_by} commit(s). Updating branch..."
+              if gh api --method PUT "repos/${REPO}/pulls/${pr_number}/update-branch" \
+                -f expected_head_sha="$head_sha" >/dev/null; then
+                echo "Merged latest ${DEFAULT_BRANCH} into PR #${pr_number}."
+              else
+                echo "::warning::Failed to update branch for PR #${pr_number} (possible merge conflict)."
+              fi
+            else
+              echo "PR #${pr_number} is already up to date with ${DEFAULT_BRANCH}."
+            fi
+
+            # 2. Enable GitHub auto-merge so the PR merges once all CI checks complete
+            if [[ "$auto_merge" == "true" ]]; then
+              echo "Auto-merge is already enabled on PR #${pr_number}."
+            else
+              echo "Enabling auto-merge (squash) on PR #${pr_number}..."
+              if gh pr merge "$pr_number" --repo "$REPO" --auto --squash; then
+                echo "Auto-merge enabled on PR #${pr_number}."
+              else
+                echo "::warning::Could not enable auto-merge on PR #${pr_number}. Ensure repository auto-merge is enabled and branch protection / required status checks are configured."
+              fi
+            fi
+          }
+
+          if [[ "$EVENT_NAME" == "pull_request_target" && -n "$PR_NUMBER" ]]; then
+            process_pr "$PR_NUMBER"
+          else
+            mapfile -t pr_numbers < <(
+              gh api --paginate "repos/${REPO}/pulls?state=open&base=${DEFAULT_BRANCH}&per_page=100" \
+                --jq '.[] | select(.user.login == "dependabot[bot]" and .draft == false) | .number'
+            )
+
+            if [[ "${#pr_numbers[@]}" -eq 0 ]]; then
+              echo "No open Dependabot PRs targeting ${DEFAULT_BRANCH}."
+              exit 0
+            fi
+
+            for num in "${pr_numbers[@]}"; do
+              process_pr "$num"
+            done
+          fi
