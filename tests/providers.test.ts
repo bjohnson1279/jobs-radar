@@ -508,7 +508,7 @@ test('temporary failures are retried and permanent ones are reported at once', a
     const errors: string[] = [];
     await scrapeGreenhouse('acme', 0, reason => errors.push(reason));
     assert.equal(calls, 3);
-    assert.deepEqual(errors, []);
+    assert.equal(errors.length, 0);
 
     calls = 0;
     mockHttp(async () => { calls++; throw httpError(404); });
