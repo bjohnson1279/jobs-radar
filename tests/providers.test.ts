@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import axios from 'axios';
+import axios, { AxiosError } from 'axios';
 import {
     scrapeGreenhouse,
     scrapeLever,
@@ -232,8 +232,9 @@ test('scrapeWorkday: paginates through postings, handles location fields and net
 
     const calls: any[] = [];
     mockHttp(async (config) => {
+        if (config.method !== 'post') return { status: 200, data: { jobPostingInfo: {} } };
         calls.push(config);
-        const { offset, limit } = config.data;
+        const { offset } = config.data;
 
         if (offset === 0) {
             // First page returns 20 items (simulating limit threshold to trigger next page)
@@ -279,7 +280,7 @@ test('scrapeWorkday: paginates through postings, handles location fields and net
     assert.equal(jobs[0].company, 'My Company Inc');
     assert.equal(jobs[0].title, 'Senior Software Engineer');
     assert.equal(jobs[0].location, 'Seattle, WA');
-    assert.equal(jobs[0].url, 'https://mycompany.wd5.myworkdayjobs.com/job/posting-0');
+    assert.equal(jobs[0].url, 'https://mycompany.wd5.myworkdayjobs.com/external_careers/job/posting-0');
 
     assert.equal(jobs[1].id, 'wd-mycompany-/job/posting-last');
     assert.equal(jobs[1].title, 'Staff Software Engineer');
@@ -430,4 +431,88 @@ test('scrapeJobicy: parses cursor pagination, currency filters, and gracefully h
     });
     const errorJobs = await scrapeJobicy();
     assert.deepEqual(errorJobs, []);
+});
+
+const httpError = (status: number, headers: Record<string, string> = {}) =>
+    new AxiosError('failed', undefined, undefined, undefined, { status, headers, data: '', statusText: '', config: {} } as any);
+
+test('every listed location is read, not only the primary one', async (t) => {
+    t.after(restoreHttp);
+    const title = 'Senior Software Engineer';
+
+    mockHttp(async () => ({ data: [{ id: '1', text: title, categories: { location: 'Austin, TX', allLocations: ['Austin, TX', 'Seattle, WA'] } }] }));
+    const [lever] = await scrapeLever('acme');
+    assert.equal(lever.location, 'Austin, TX; Seattle, WA');
+    assert.equal(lever.isLocal, true);
+
+    mockHttp(async () => ({ data: { jobs: [
+        { id: '1', title, location: 'HQ', address: { postalAddress: { addressLocality: 'Seattle', addressRegion: 'Washington', addressCountry: 'United States' } } },
+        { id: '2', title, location: 'Austin, TX', secondaryLocations: [{ location: 'Seattle, WA' }] },
+    ] } }));
+    const ashby = await scrapeAshby('acme');
+    assert.deepEqual(ashby.map(job => job.location), ['HQ (Seattle, Washington)', 'Austin, TX; Seattle, WA']);
+    assert.ok(ashby.every(job => job.isLocal));
+
+    mockHttp(async () => ({ data: { jobs: [
+        { id: 1, title, location: { name: 'Multiple Locations' }, offices: [{ name: 'West', location: 'Seattle, WA' }] },
+        { id: 2, title, location: { name: 'Remote, Brazil' }, offices: [{ name: 'HQ', location: 'Seattle, WA' }] },
+    ] } }));
+    const greenhouse = await scrapeGreenhouse('acme');
+    assert.deepEqual(greenhouse.map(job => job.isLocal), [true, false]);
+});
+
+test('scrapeAshby: hybrid roles are not reported as remote', async (t) => {
+    t.after(restoreHttp);
+    mockHttp(async () => ({ data: { jobs: ['Hybrid', 'Remote'].map((workplaceType, id) => ({
+        id, title: 'Senior Software Engineer', location: 'Austin, TX, United States', isRemote: true, workplaceType,
+    })) } }));
+    const jobs = await scrapeAshby('acme');
+    assert.deepEqual(jobs.map(job => job.remoteHint), [false, true]);
+    assert.deepEqual(jobs.map(job => job.isRemote), [false, true]);
+});
+
+test('scrapeWorkday: reads posting details to expand collapsed locations, only where needed', async (t) => {
+    t.after(restoreHttp);
+    const requested: string[] = [];
+    mockHttp(async (config) => {
+        if (config.method === 'post') return { data: { jobPostings: [
+            { title: 'Senior Software Engineer', locationsText: '2 Locations', externalPath: '/job/a' },
+            { title: 'Senior Software Engineer', locationsText: 'Pune, India', externalPath: '/job/b' },
+            { title: 'Senior Software Engineer', locationsText: 'Seattle, WA', externalPath: '/job/c' },
+        ] } };
+        requested.push(config.url);
+        if (config.url.endsWith('/job/c')) throw httpError(404);
+        return { data: { jobPostingInfo: {
+            location: 'Austin, Texas', additionalLocations: ['Seattle, Washington'], jobDescription: '<p>TypeScript</p>',
+            country: { descriptor: 'United States of America' }, externalUrl: 'https://acme.example/careers/a',
+        } } };
+    });
+    const errors: string[] = [];
+    const jobs = await scrapeWorkday({ tenant: 'acme', datacenter: 'wd1', site: 'Careers', displayName: 'Acme' }, reason => errors.push(reason));
+    assert.deepEqual(requested, ['a', 'c'].map(id => `https://acme.wd1.myworkdayjobs.com/wday/cxs/acme/Careers/job/${id}`));
+    assert.equal(jobs[0].location, 'Austin, Texas; Seattle, Washington');
+    assert.equal(jobs[0].isLocal, true);
+    assert.equal(jobs[0].description, '<p>TypeScript</p>');
+    assert.equal(jobs[0].url, 'https://acme.example/careers/a');
+    assert.equal(jobs[2].isLocal, true); // Kept from the summary when its details fail.
+    assert.deepEqual(errors, ['Could not read the details of 1 posting']);
+});
+
+test('temporary failures are retried and permanent ones are reported at once', async (t) => {
+    t.after(restoreHttp);
+    let calls = 0;
+    mockHttp(async () => {
+        if (++calls < 3) throw httpError(503, { 'retry-after': '0.01' });
+        return { data: { jobs: [] } };
+    });
+    const errors: string[] = [];
+    await scrapeGreenhouse('acme', 0, reason => errors.push(reason));
+    assert.equal(calls, 3);
+    assert.deepEqual(errors, []);
+
+    calls = 0;
+    mockHttp(async () => { calls++; throw httpError(404); });
+    await scrapeGreenhouse('acme', 0, reason => errors.push(reason));
+    assert.equal(calls, 1);
+    assert.match(errors[0], /404/);
 });

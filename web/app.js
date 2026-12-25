@@ -17,7 +17,16 @@ function element(tag, text, className) {
     if (className) node.className = className;
     return node;
 }
+function renderSourceErrors() {
+    const failed = (state.sources || []).filter(source => source.errors.length);
+    const panel = document.querySelector('#source-errors');
+    if (!panel) return;
+    panel.hidden = !failed.length || state.refreshing;
+    panel.querySelector('summary').textContent = `${failed.length} of ${(state.sources || []).length} job boards could not be fully read. Their earlier listings are kept.`;
+    panel.querySelector('ul').replaceChildren(...failed.map(source => element('li', `${source.label}: ${source.errors.join('; ')}`)));
+}
 function render() {
+    renderSourceErrors();
     if (state.profile) {
         document.querySelector('#profile-description').textContent = state.profile.description;
         const label = state.profile.locationLabel;

@@ -93,7 +93,7 @@ The web server saves listing snapshots, source publication dates, first-seen and
 
 The default view shows unapplied listings from the latest search. Use **Applied - all history** or **All history** to see saved records eligible under your current profile. Mark a job applied with an editable date, update it, or undo the status. Opening an application link does not mark a listing applied; the app does not submit applications.
 
-Publication dates are used when provided. Ashby dates are labeled **Last published**; unavailable dates fall back to **First seen**, which measures discovery rather than original publication. Age does not affect scoring. Missing jobs remain in history as **Not returned in latest search**, which does not confirm closure. New provider listing IDs are tracked separately even if company/title are the same.
+Publication dates are used when provided. Ashby dates are labeled **Last published**; unavailable dates fall back to **First seen**, which measures discovery rather than original publication. Age does not affect scoring. Missing jobs remain in history as **Not returned in latest search**, which does not confirm closure. When a job board cannot be read, the page names it and its earlier listings stay in the latest search. New provider listing IDs are tracked separately even if company/title are the same.
 
 Preferences can be changed without deleting history. Saved listings are reclassified and rescored on read. CLI searches do not update application history.
 
@@ -139,7 +139,7 @@ The ignore rules do not remove files that were already committed; inspect the st
 
 ## Limitations
 
-Provider errors currently skip the source, and aggregator discovery windows may omit older listings. Workday currently scores only title/location information. Titles and descriptions are matched with configurable patterns, including optional skills and boilerplate; scores are heuristic fit indicators, not hiring probabilities. Source country/location text can be ambiguous, so strict filters can omit otherwise suitable roles. Board slugs and current source availability are not validated at startup.
+Aggregator discovery windows may omit older listings. Workday descriptions are read only for postings whose location could be eligible. Titles and descriptions are matched with configurable patterns, including optional skills and boilerplate; scores are heuristic fit indicators, not hiring probabilities. Source country/location text can be ambiguous, so strict filters can omit otherwise suitable roles. Board slugs and source availability are checked during a search, not at startup.
 
 ## Security Policy & Vulnerability Reporting
 

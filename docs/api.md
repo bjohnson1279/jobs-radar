@@ -100,10 +100,15 @@ Retrieves the active profile configuration, ranked listing snapshots with calcul
       }
     ],
     "updatedAt": "string | null",
+    "sources": [
+      { "id": "string", "label": "string", "matches": "number", "errors": [ "string" ] }
+    ],
     "refreshing": "boolean",
     "error": "string | null"
   }
   ```
+
+`sources` describes each board read by the latest search. `matches` counts title matches before location filtering, and `errors` is empty when the whole board was read.
 
 #### Practical Usage
 Called on web app load and after background refreshes to populate and filter listing cards. Jobs are pre-ranked according to `rawScore` descending, then company, then title.
