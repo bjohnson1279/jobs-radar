@@ -99,13 +99,13 @@ export const server = createServer(async (req, res) => {
         } else if (url.pathname === '/api/jobs') {
             if (req.method !== 'GET') { methodNotAllowed('GET'); return; }
             const saved = store.snapshot();
-            json(200, { profile: { ...settings.profile, locationLabel: settings.location.label, country: settings.location.country.name, includeLocal: settings.location.includeLocal, includeRemote: settings.location.includeRemote }, jobs: rankJobs(saved.jobs), updatedAt: saved.updatedAt, refreshing: !!refresh, error });
+            json(200, { profile: { ...settings.profile, locationLabel: settings.location.label, country: settings.location.country.name, includeLocal: settings.location.includeLocal, includeRemote: settings.location.includeRemote }, jobs: rankJobs(saved.jobs), updatedAt: saved.updatedAt, sources: saved.sources ?? [], refreshing: !!refresh, error });
         } else if (url.pathname === '/api/refresh') {
             if (req.method !== 'POST') { methodNotAllowed('POST'); return; }
             if (req.headers['x-jobs-radar'] !== 'refresh') { json(403, { error: 'Invalid refresh request' }); return; }
             if (!refresh) {
                 error = null;
-                refresh = collectJobs().then(result => store.recordSearch(result))
+                refresh = collectJobs().then(({ jobs, sources }) => store.recordSearch(jobs, undefined, sources))
                     .catch(() => { error = 'Search failed. Try refreshing again.'; })
                     .finally(() => { refresh = null; });
             }

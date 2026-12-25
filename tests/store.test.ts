@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openStore } from '../src/storage/store.ts';
 import { deduplicateJobs } from '../src/presentation/output.ts';
@@ -151,4 +152,21 @@ test('store isolates cloned salary metadata and serializes concurrent mutations'
     } finally {
         await rm(directory, { recursive: true, force: true });
     }
+});
+
+test('jobs from a board that failed stay in the latest search; jobs a working board dropped do not', async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'jobs-radar-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const store = await openStore(join(directory, 'jobs.json'));
+    await store.recordSearch([{ ...job, id: 'a', source: 'greenhouse:a' }, { ...job, id: 'b', source: 'greenhouse:b' }], '2026-10-01T00:00:00.000Z');
+    const sources = [
+        { id: 'greenhouse:a', label: 'Greenhouse a', matches: 0, errors: ['HTTP 503'] },
+        { id: 'greenhouse:b', label: 'Greenhouse b', matches: 0, errors: [] },
+    ];
+    await store.recordSearch([], '2026-10-02T00:00:00.000Z', sources);
+    const saved = (await openStore(join(directory, 'jobs.json'))).snapshot();
+    assert.deepEqual(saved.jobs.map(({ id, inLatestSearch, lastSeenAt }) => [id, inLatestSearch, lastSeenAt]), [
+        ['a', true, '2026-10-01T00:00:00.000Z'], ['b', false, '2026-10-01T00:00:00.000Z'],
+    ]);
+    assert.deepEqual(saved.sources, sources);
 });
