@@ -37,6 +37,8 @@ The examples set `allowUnspecifiedRemote: false` and `allowMultiCountryRemote: f
 
 Local eligibility matches `localPattern` or a tier, unless a tier-only match is disambiguated by `excludedLocalPattern`. Tiers contain `label`, `pattern`, and nonnegative `points`. The highest matching tier wins. Zero-point tiers still make a location eligible. These are preference bonuses, not measured distances or commute times. Verify that a matching office is available for the role.
 
+When a listing names several places (`Lehi, UT; Austin, TX`), each is judged alone, so one matching office is enough. For a United States profile, state names and codes such as Georgia, New Mexico, or `UT / CO` are not read as foreign countries. A tier name followed by a state that `localPattern` does not match (`Sandy Springs, Georgia`) is not local.
+
 Use `includeLocal` and `includeRemote` to enable result categories. A remote-only profile can set `includeLocal: false`, empty local patterns, and no tiers. The source's remote hint does not override country restrictions.
 
 ## Scoring
@@ -50,6 +52,8 @@ Targets are independent of boards: adding a source board does not automatically 
 ## Sources
 
 Greenhouse, Lever, and Ashby arrays contain career-board slugs. Find them in the employer's career-board URL; the example leaves those arrays empty to avoid implying real target employers. Workday entries contain `tenant`, `datacenter`, `site`, and `displayName` based on the employer's career URL.
+
+Rate limits, timeouts, and server errors are retried twice. A board that still fails, or whose name is wrong (HTTP 404), is listed on the page and in the CLI output.
 
 `remoteok` and `jobicy` each have `enabled` and `tags`; Jobicy also has `maxPages`. Disabling a source skips it. These aggregators supply remote roles regardless of your configured profession. ATS boards are queried individually rather than searching every employer on a platform.
 

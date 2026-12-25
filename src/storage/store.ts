@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { JobPosting } from '../domain/types.ts';
+import type { JobPosting, SourceStatus } from '../domain/types.ts';
 
 export interface TrackedJob extends JobPosting {
     firstSeenAt: string;
@@ -9,7 +9,7 @@ export interface TrackedJob extends JobPosting {
     appliedAt: string | null;
     inLatestSearch: boolean;
 }
-interface Snapshot { version: 1; updatedAt: string | null; jobs: TrackedJob[] }
+interface Snapshot { version: 1; updatedAt: string | null; jobs: TrackedJob[]; sources?: SourceStatus[] }
 
 // Single-server store. Serialize mutations and replace the file atomically.
 export async function openStore(path: string) {
@@ -35,6 +35,7 @@ export async function openStore(path: string) {
         version: current.version,
         updatedAt: current.updatedAt,
         jobs: current.jobs.map(cloneJob),
+        sources: current.sources ?? [],
     });
 
     // Performance optimization: Maintain an indexed Map of job IDs to enable O(1) existence checks
@@ -60,8 +61,11 @@ export async function openStore(path: string) {
     return {
         has: (id: string) => jobMap.has(id),
         snapshot: () => createSnapshot(state),
-        recordSearch: (jobs: JobPosting[], now = new Date().toISOString()) => mutate(next => {
-            next.jobs.forEach(job => { job.inLatestSearch = false; });
+        recordSearch: (jobs: JobPosting[], now = new Date().toISOString(), sources: SourceStatus[] = []) => mutate(next => {
+            // A board that could not be read says nothing about its jobs, so keep them listed as they were.
+            const unread = new Set(sources.filter(source => source.errors.length).map(source => source.id));
+            next.jobs.forEach(job => { if (!job.source || !unread.has(job.source)) job.inLatestSearch = false; });
+            next.sources = sources;
             // Build a map of saved jobs to reduce lookups from O(N^2) to O(N)
             const jobMap = new Map(next.jobs.map(saved => [saved.id, saved]));
             for (const job of jobs) {

@@ -1,5 +1,6 @@
 export interface JobPosting {
     id: string;
+    source?: string; // Board that supplied the listing, e.g. 'greenhouse:acme'.
     title: string;
     company: string;
     url: string;
@@ -23,4 +24,11 @@ export interface WorkdayBoard {
     datacenter: string; // e.g. 'wd5'
     site: string;       // the career site name segment
     displayName: string;
+}
+
+export interface SourceStatus {
+    id: string;
+    label: string;
+    matches: number;  // Listings whose title matched, before location filtering.
+    errors: string[]; // Empty when the whole board was read.
 }
