@@ -178,7 +178,7 @@ test('collectJobs: scrapes configured boards across Greenhouse, Lever, Ashby, Wo
         console.log = originalConsoleLog;
     });
 
-    const jobs = await collectJobs();
+    const { jobs } = await collectJobs();
 
     // Verify jobs collected from sources
     const ids = jobs.map(j => j.id);
@@ -212,7 +212,7 @@ test('collectJobs: skips empty or disabled sources', async (t) => {
         throw new Error('Should not make any HTTP requests when all sources are disabled');
     });
 
-    const jobs = await collectJobs();
+    const { jobs } = await collectJobs();
     assert.deepEqual(jobs, []);
 });
 
@@ -349,4 +349,26 @@ test('run: handles includeLocal set to false', async (t) => {
     assert.ok(outputText.includes(`LOCAL MATCHES: ${settings.location.label} (0)`));
     assert.ok(outputText.includes('REMOTE MATCHES (1)'));
     assert.ok(outputText.includes('https://gh.example/11'));
+});
+
+test('collectJobs: reports a failed board and still returns the others', async (t) => {
+    t.after(restoreHttp);
+    const origSources = structuredClone(settings.sources);
+    const origLog = console.log;
+    t.after(() => { settings.sources = origSources; console.log = origLog; });
+    console.log = () => {};
+    settings.sources = {
+        greenhouse: ['good', 'broken'], lever: [], ashby: [], workday: [],
+        remoteok: { enabled: false, tags: [] }, jobicy: { enabled: false, tags: [], maxPages: 1 },
+    };
+    mockHttp(async (config) => {
+        if (config.url.includes('/broken/')) throw new Error('down');
+        return { data: { jobs: [{ id: 1, title: 'Senior Software Engineer', location: { name: 'Seattle, WA' } }] } };
+    });
+    const { jobs, sources } = await collectJobs();
+    assert.deepEqual(jobs.map(job => job.source), ['greenhouse:good']);
+    assert.deepEqual(sources, [
+        { id: 'greenhouse:good', label: 'Greenhouse good', matches: 1, errors: [] },
+        { id: 'greenhouse:broken', label: 'Greenhouse broken', matches: 0, errors: ['Unexpected response'] },
+    ]);
 });

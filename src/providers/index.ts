@@ -1,4 +1,5 @@
-import axios from 'axios';
+import { setTimeout as sleep } from 'node:timers/promises';
+import axios, { type AxiosRequestConfig } from 'axios';
 import { sourceDate } from '../domain/dates.ts';
 import type { JobPosting, WorkdayBoard } from '../domain/types.ts';
 import { matchesTitle } from '../domain/filters.ts';
@@ -9,15 +10,59 @@ import { extractAshbyCompensation } from '../presentation/output.ts';
 
 const http = axios.create({ timeout: 15_000 });
 
-export async function scrapeGreenhouse(company: string, companyBonus: number = 0): Promise<JobPosting[]> {
+export type ReportFailure = (reason: string) => void;
+const ignoreFailure: ReportFailure = () => {};
+
+export function describeFailure(error: any): string {
+    const status = error?.response?.status;
+    if (status === 404) return 'Board not found (HTTP 404). Check its name in the configuration.';
+    if (status) return `HTTP ${status}`;
+    if (error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT') return 'Timed out';
+    if (error?.isAxiosError) return `Connection failed${error.code ? ` (${error.code})` : ''}`;
+    return 'Unexpected response';
+}
+
+const RETRY_DELAYS_MS = [1_000, 3_000];
+const MAX_RETRY_AFTER_MS = 15_000;
+
+// Retry outages and rate limits. Other failures, such as a wrong board name, will not fix themselves.
+async function withRetry<T>(request: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await request();
+        } catch (error: any) {
+            const status = error?.response?.status;
+            const transient = status ? status === 429 || status >= 500 : Boolean(error?.isAxiosError);
+            if (!transient || attempt >= RETRY_DELAYS_MS.length) throw error;
+            const retryAfter = Number(error.response?.headers?.['retry-after']) * 1_000;
+            await sleep(Math.min(MAX_RETRY_AFTER_MS, retryAfter > 0 ? retryAfter : RETRY_DELAYS_MS[attempt]));
+        }
+    }
+}
+
+const get = (url: string, options?: AxiosRequestConfig) => withRetry(() => http.get(url, options));
+const post = (url: string, body: unknown, options?: AxiosRequestConfig) => withRetry(() => http.post(url, body, options));
+
+function joinPlaces(places: unknown[]): string {
+    const names = places.filter((place): place is string => typeof place === 'string').map(place => place.trim()).filter(Boolean);
+    return [...new Set(names)].join('; ');
+}
+
+// Placeholders that say nothing about where the job is; the offices attached to the posting do.
+const vagueLocation = /^(?:(?:multiple|various|several|\d+) (?:locations?|offices?)|hybrid|on-?site|in[- ]office|hq|headquarters)?$/i;
+
+export async function scrapeGreenhouse(company: string, companyBonus: number = 0, report: ReportFailure = ignoreFailure): Promise<JobPosting[]> {
     try {
-        const res = await http.get(
+        const res = await get(
             `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(company)}/jobs?content=true`
         );
         return res.data.jobs
             .filter((job: any) => matchesTitle(job.title))
             .map((job: any) => {
-                const loc = job.location?.name || '';
+                const named = (job.location?.name || '').trim();
+                const loc = vagueLocation.test(named)
+                    ? joinPlaces([named, ...(job.offices || []).map((office: any) => office.location || office.name)])
+                    : named;
                 const { isLocal, isRemoteEligible, locationScore } = parseLocation(loc, job.title);
                 return {
                     id: `gh-${company}-${job.id}`,
@@ -34,18 +79,19 @@ export async function scrapeGreenhouse(company: string, companyBonus: number = 0
                     score: scoreJob(job.content || '', job.title, locationScore, companyBonus),
                 };
             });
-    } catch {
+    } catch (error) {
+        report(describeFailure(error));
         return [];
     }
 }
 
-export async function scrapeLever(company: string, companyBonus: number = 0): Promise<JobPosting[]> {
+export async function scrapeLever(company: string, companyBonus: number = 0, report: ReportFailure = ignoreFailure): Promise<JobPosting[]> {
     try {
-        const res = await http.get(`https://api.lever.co/v0/postings/${encodeURIComponent(company)}?mode=json`);
+        const res = await get(`https://api.lever.co/v0/postings/${encodeURIComponent(company)}?mode=json`);
         return res.data
             .filter((job: any) => matchesTitle(job.text))
             .map((job: any) => {
-                const loc = job.categories?.location || '';
+                const loc = joinPlaces([job.categories?.location, ...(job.categories?.allLocations || [])]);
                 const { isLocal, isRemoteEligible, locationScore } = parseLocation(loc, job.text);
                 return {
                     id: `lever-${company}-${job.id}`,
@@ -61,24 +107,40 @@ export async function scrapeLever(company: string, companyBonus: number = 0): Pr
                     score: scoreJob(job.descriptionPlain || '', job.text, locationScore, companyBonus),
                 };
             });
-    } catch {
+    } catch (error) {
+        report(describeFailure(error));
         return [];
     }
 }
 
-export async function scrapeAshby(company: string, companyBonus: number = 0): Promise<JobPosting[]> {
+// Ashby office names can be internal labels such as "HQ"; the structured address holds the city.
+function ashbyPlace(name: string | null | undefined, address: any): string {
+    const label = (name || '').trim();
+    const known = label.toLowerCase();
+    const city = address?.addressLocality;
+    if (!city || known.includes(String(city).toLowerCase())) return label;
+    const place = [city, address.addressRegion].filter(Boolean).join(', ');
+    return label ? `${label} (${place})` : place;
+}
+
+export async function scrapeAshby(company: string, companyBonus: number = 0, report: ReportFailure = ignoreFailure): Promise<JobPosting[]> {
     try {
-        const res = await http.get(
+        const res = await get(
             `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(company)}?includeCompensation=true`
         );
         return (res.data.jobs || [])
             .filter((job: any) => matchesTitle(job.title))
             .map((job: any) => {
-                const loc = job.location || '';
-                const { isLocal, isRemoteEligible, locationScore } = parseLocation(job.isRemote ? `${loc} Remote` : loc, job.title);
+                const loc = joinPlaces([
+                    ashbyPlace(job.location, job.address?.postalAddress),
+                    ...(job.secondaryLocations || []).map((other: any) => ashbyPlace(other.location, other.address?.postalAddress ?? other.address)),
+                ]);
+                // Ashby also sets isRemote for hybrid roles, so prefer the explicit workplace type.
+                const remote = job.workplaceType ? job.workplaceType === 'Remote' : Boolean(job.isRemote);
+                const { isLocal, isRemoteEligible, locationScore } = parseLocation(remote ? `${loc} Remote` : loc, job.title);
                 return {
                     id: `ashby-${company}-${job.id ?? job.jobUrl ?? job.applyUrl}`,
-                    remoteHint: Boolean(job.isRemote),
+                    remoteHint: remote,
                     country: job.address?.postalAddress?.addressCountry || '',
                     postedAt: sourceDate(job.publishedAt),
                     postedDateKind: 'lastPublished' as const,
@@ -94,23 +156,27 @@ export async function scrapeAshby(company: string, companyBonus: number = 0): Pr
                     _ashbyCompensation: extractAshbyCompensation(job),
                 };
             });
-    } catch {
+    } catch (error) {
+        report(describeFailure(error));
         return [];
     }
 }
 
-export async function scrapeWorkday(board: WorkdayBoard): Promise<JobPosting[]> {
+export async function scrapeWorkday(board: WorkdayBoard, report: ReportFailure = ignoreFailure): Promise<JobPosting[]> {
     const base = `https://${board.tenant}.${board.datacenter}.myworkdayjobs.com`;
     const endpoint = `${base}/wday/cxs/${encodeURIComponent(board.tenant)}/${encodeURIComponent(board.site)}/jobs`;
+    const detailBase = endpoint.replace(/\/jobs$/, '');
     const jobs: JobPosting[] = [];
     const companyBonus = companyBonusFor(board.displayName);
+    let failedDetails = 0;
 
     try {
         let offset = 0;
         const limit = 20;
+        const maxPostings = 10_000; // Stops a board that ignores the offset from looping forever.
 
-        while (true) {
-            const res = await http.post(endpoint,
+        while (offset < maxPostings) {
+            const res = await post(endpoint,
                 { limit, offset, searchText: '', appliedFacets: {} },
                 { headers: { 'Content-Type': 'application/json' } }
             );
@@ -122,28 +188,51 @@ export async function scrapeWorkday(board: WorkdayBoard): Promise<JobPosting[]> 
                 const title = job.title || '';
                 if (!matchesTitle(title)) continue;
 
-                const loc = job.locationsText || job.location || '';
-                const { isLocal, isRemoteEligible, locationScore } = parseLocation(loc, title);
+                let loc = job.locationsText || job.location || '';
+                let description = '';
+                let country = '';
+                let remoteHint = false;
+                let url = `${base}/${encodeURIComponent(board.site)}${job.externalPath}`;
+
+                // Search results shorten several offices to "3 Locations" and omit descriptions. Read the
+                // posting itself when it could be eligible, and skip that request for the rest.
+                const listed = parseLocation(loc, title);
+                if (!loc || /^\d+ locations?$/i.test(loc) || listed.isLocal || listed.isRemoteEligible) {
+                    try {
+                        const info = (await get(`${detailBase}${job.externalPath}`)).data.jobPostingInfo;
+                        loc = joinPlaces([info.location, ...(info.additionalLocations || [])]) || loc;
+                        description = info.jobDescription || '';
+                        country = info.country?.descriptor || '';
+                        remoteHint = /^(?:fully )?remote$/i.test(info.remoteType || '');
+                        url = info.externalUrl || url;
+                    } catch {
+                        failedDetails++;
+                    }
+                }
+                const { isLocal, isRemoteEligible, locationScore } = parseLocation(remoteHint ? `${loc} Remote` : loc, title, country);
 
                 jobs.push({
                     id: `wd-${board.tenant}-${job.externalPath}`,
                     title,
                     company: board.displayName,
-                    url: `${base}${job.externalPath}`,
+                    url,
                     location: loc,
-                    description: '', // full desc requires a second per-job request
+                    country,
+                    remoteHint,
+                    description,
                     isRemote: isRemoteEligible,
                     isLocal,
                     locationScore,
-                    score: scoreJob('', title, locationScore, companyBonus),
+                    score: scoreJob(description, title, locationScore, companyBonus),
                 });
             }
 
             if (postings.length < limit) break;
             offset += limit;
         }
-    } catch {
-        // silently skip boards that block or have changed endpoints
+        if (failedDetails) report(`Could not read the details of ${failedDetails} posting${failedDetails === 1 ? '' : 's'}`);
+    } catch (error) {
+        report(describeFailure(error));
     }
 
     return jobs;
@@ -151,14 +240,14 @@ export async function scrapeWorkday(board: WorkdayBoard): Promise<JobPosting[]> 
 
 // Scrape RemoteOK — indexes jobs from many ATS platforms, no company slug needed.
 // Uses tag-based filtering to pre-filter for relevant roles.
-export async function scrapeRemoteOK(): Promise<JobPosting[]> {
+export async function scrapeRemoteOK(report: ReportFailure = ignoreFailure): Promise<JobPosting[]> {
     const TAGS = settings.sources.remoteok.tags;
     const jobs: JobPosting[] = [];
     const seenIds = new Set<string>();
 
     for (const tag of TAGS) {
         try {
-            const res = await http.get(`https://remoteok.com/api?tag=${encodeURIComponent(tag)}`, {
+            const res = await get(`https://remoteok.com/api?tag=${encodeURIComponent(tag)}`, {
                 headers: { 'User-Agent': 'jobs-radar/1.0 (personal job search tool)' },
             });
             // First element is metadata/legal notice, skip it
@@ -199,8 +288,8 @@ export async function scrapeRemoteOK(): Promise<JobPosting[]> {
                     _salary: salary,
                 });
             }
-        } catch {
-            // tag failed, continue
+        } catch (error) {
+            report(`Tag "${tag}": ${describeFailure(error)}`);
         }
     }
 
@@ -209,7 +298,7 @@ export async function scrapeRemoteOK(): Promise<JobPosting[]> {
 
 // Scrape Jobicy — indexes jobs from many ATS platforms, no company slug needed.
 // Supports cursor-based pagination and tag/industry filtering.
-export async function scrapeJobicy(): Promise<JobPosting[]> {
+export async function scrapeJobicy(report: ReportFailure = ignoreFailure): Promise<JobPosting[]> {
     const SEARCH_TAGS = settings.sources.jobicy.tags;
     const jobs: JobPosting[] = [];
     const seenIds = new Set<number>();
@@ -224,7 +313,7 @@ export async function scrapeJobicy(): Promise<JobPosting[]> {
                 const params: Record<string, string> = { count: '20', tag };
                 if (cursor) params.cursor = cursor;
 
-                const res = await http.get('https://jobicy.com/api/v2/remote-jobs', { params });
+                const res = await get('https://jobicy.com/api/v2/remote-jobs', { params });
                 const data = res.data;
                 const postings: any[] = data.jobs || [];
                 if (postings.length === 0) break;
@@ -267,8 +356,8 @@ export async function scrapeJobicy(): Promise<JobPosting[]> {
                 cursor = data.nextCursor ?? null;
                 page++;
             }
-        } catch {
-            // tag failed, continue
+        } catch (error) {
+            report(`Tag "${tag}": ${describeFailure(error)}`);
         }
     }
 
