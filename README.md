@@ -6,7 +6,7 @@ The committed configurations and test fixtures are generic examples. Personal pr
 
 ## Quick start with Node.js
 
-Requires Node.js 22.18 or later (native TypeScript support) and npm.
+Requires Node.js 24 or later (native TypeScript support) and npm.
 
 ```sh
 npm ci
